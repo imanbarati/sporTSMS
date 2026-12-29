@@ -1,4 +1,4 @@
-name: Android Unsigned APK CI & Auto-Tag Release
+name: Android APK CI & Auto-Tag Release
 
 on:
   push:
@@ -28,12 +28,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: android-unsigned-apk-${{ github.ref }}
+  group: android-apk-ci-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   build:
-    name: Test & Build Unsigned APK
+    name: Test, Build & Sign APK
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -42,6 +42,7 @@ jobs:
       version_tag: ${{ steps.version.outputs.version_tag }}
       version_code: ${{ steps.version.outputs.version_code }}
       apk_filename: ${{ steps.package.outputs.apk_filename }}
+      signing_mode: ${{ steps.package.outputs.signing_mode }}
 
     steps:
       - name: Checkout repository (full history for version tags)
@@ -144,7 +145,7 @@ jobs:
       - name: Run unit tests
         run: ./gradlew :app:testDebugUnitTest --no-daemon
 
-      - name: Build unsigned release APK
+      - name: Build release APK
         env:
           VERSION_NAME: ${{ steps.version.outputs.version_name }}
           VERSION_CODE: ${{ steps.version.outputs.version_code }}
@@ -155,32 +156,101 @@ jobs:
             -PciVersionCode="${VERSION_CODE}" \
             --no-daemon
 
-      - name: Package unsigned APK and SHA-256 checksum
+      - name: Align, sign, and verify installable APK
         id: package
         env:
           VERSION_TAG: ${{ steps.version.outputs.version_tag }}
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          BUILD_TOOLS_DIR="$(find "${SDK_ROOT}/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1 || true)"
+          if [[ -z "$BUILD_TOOLS_DIR" || ! -x "${BUILD_TOOLS_DIR}/apksigner" || ! -x "${BUILD_TOOLS_DIR}/zipalign" ]]; then
+            echo "Error: build-tools with apksigner and zipalign not found under ${SDK_ROOT}/build-tools"
+            exit 1
+          fi
+          ZIPALIGN="${BUILD_TOOLS_DIR}/zipalign"
+          APKSIGNER="${BUILD_TOOLS_DIR}/apksigner"
+          echo "Using build-tools: ${BUILD_TOOLS_DIR}"
+
           APK_SRC="$(find app/build/outputs/apk/release -maxdepth 1 -name '*unsigned*.apk' -o -name 'app-release.apk' | head -n 1)"
           if [[ -z "$APK_SRC" || ! -f "$APK_SRC" ]]; then
-            echo "Error: Could not locate generated unsigned release APK in app/build/outputs/apk/release/"
+            echo "Error: Could not locate generated release APK in app/build/outputs/apk/release/"
             ls -la app/build/outputs/apk/release/ || true
             exit 1
           fi
 
+          WORK_DIR="$(mktemp -d)"
+          KEYSTORE_PATH="${WORK_DIR}/signing.jks"
+          ALIGNED_APK="${WORK_DIR}/aligned.apk"
+          cleanup() {
+            rm -rf "$WORK_DIR"
+          }
+          trap cleanup EXIT
+
+          # Page-align APK entries before signing (required for Android 11+ / Galaxy A53)
+          "$ZIPALIGN" -p -f 4 "$APK_SRC" "$ALIGNED_APK"
+
+          if [[ -n "$RELEASE_KEYSTORE_BASE64" && -n "$RELEASE_STORE_PASSWORD" && -n "$RELEASE_KEY_ALIAS" ]]; then
+            echo "$RELEASE_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+            SIGN_ALIAS="$RELEASE_KEY_ALIAS"
+            SIGN_STORE_PASS="$RELEASE_STORE_PASSWORD"
+            SIGN_KEY_PASS="${RELEASE_KEY_PASSWORD:-$RELEASE_STORE_PASSWORD}"
+            SIGNING_MODE="release-keystore"
+            echo "Signing APK with repository release keystore secret."
+          else
+            # Fallback: generate an ephemeral signing key so the APK is immediately installable
+            # on Android devices (Android refuses to install unsigned APKs).
+            SIGN_ALIAS="relaysms-ci"
+            SIGN_STORE_PASS="$(openssl rand -hex 24)"
+            SIGN_KEY_PASS="$SIGN_STORE_PASS"
+            SIGNING_MODE="ci-ephemeral"
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE_PATH" \
+              -storetype JKS \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -alias "$SIGN_ALIAS" \
+              -storepass "$SIGN_STORE_PASS" \
+              -keypass "$SIGN_KEY_PASS" \
+              -dname "CN=RelaySMS CI, OU=Mobile, O=RelaySMS, L=NA, ST=NA, C=US" \
+              >/dev/null 2>&1
+            echo "::warning::RELEASE_KEYSTORE_BASE64 secrets not set. Signed with a temporary CI key so it installs on devices; add keystore secrets for seamless in-place updates."
+          fi
+
           mkdir -p dist
-          APK_FILENAME="RelaySMS-${VERSION_TAG}-unsigned.apk"
-          cp "$APK_SRC" "dist/${APK_FILENAME}"
+          export SIGN_STORE_PASS SIGN_KEY_PASS
+          APK_FILENAME="RelaySMS-${VERSION_TAG}.apk"
+          "$APKSIGNER" sign \
+            --ks "$KEYSTORE_PATH" \
+            --ks-key-alias "$SIGN_ALIAS" \
+            --ks-pass "env:SIGN_STORE_PASS" \
+            --key-pass "env:SIGN_KEY_PASS" \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out "dist/${APK_FILENAME}" \
+            "$ALIGNED_APK"
+
+          echo "Verifying APK signature..."
+          "$APKSIGNER" verify --verbose --print-certs "dist/${APK_FILENAME}"
+
           (cd dist && sha256sum "${APK_FILENAME}" > SHA256SUMS.txt)
 
           echo "apk_filename=${APK_FILENAME}" >> "$GITHUB_OUTPUT"
-          echo "Packaged dist/${APK_FILENAME}"
+          echo "signing_mode=${SIGNING_MODE}" >> "$GITHUB_OUTPUT"
+          echo "Packaged signed dist/${APK_FILENAME} (mode=${SIGNING_MODE})"
           cat dist/SHA256SUMS.txt
 
-      - name: Upload unsigned APK artifact
+      - name: Upload signed APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: RelaySMS-${{ steps.version.outputs.version_tag }}-unsigned
+          name: RelaySMS-${{ steps.version.outputs.version_tag }}
           path: |
             dist/${{ steps.package.outputs.apk_filename }}
             dist/SHA256SUMS.txt
@@ -201,10 +271,10 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Download unsigned APK artifact
+      - name: Download signed APK artifact
         uses: actions/download-artifact@v4
         with:
-          name: RelaySMS-${{ needs.build.outputs.version_tag }}-unsigned
+          name: RelaySMS-${{ needs.build.outputs.version_tag }}
           path: dist
 
       - name: Create and push automatic version tag
@@ -219,16 +289,24 @@ jobs:
           if git rev-parse "$VERSION_TAG" >/dev/null 2>&1; then
             echo "Tag ${VERSION_TAG} already exists; skipping tag creation."
           else
-            git tag -a "$VERSION_TAG" "$COMMIT_SHA" -m "Automated release ${VERSION_TAG} (unsigned APK)"
+            git tag -a "$VERSION_TAG" "$COMMIT_SHA" -m "Automated release ${VERSION_TAG}"
             git push origin "$VERSION_TAG"
             echo "Created and pushed tag ${VERSION_TAG}"
           fi
 
-      - name: Publish GitHub Release with unsigned APK
+      - name: Publish GitHub Release with signed APK
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.build.outputs.version_tag }}
-          name: RelaySMS ${{ needs.build.outputs.version_tag }} (Unsigned APK)
+          name: RelaySMS ${{ needs.build.outputs.version_tag }}
+          body: |
+            Automated build of **RelaySMS ${{ needs.build.outputs.version_tag }}** (`${{ needs.build.outputs.apk_filename }}`).
+            Signing mode: `${{ needs.build.outputs.signing_mode }}`
+
+            **Install note (Samsung Galaxy / Android 12–16):**
+            - Verify the APK checksum with `SHA256SUMS.txt`.
+            - If updating from a build signed with a different key, uninstall the previous version first.
+            - If blocked by Samsung Auto Blocker, temporarily allow installation from your browser/Files app in **Settings → Security and privacy → Auto Blocker** (or **Install unknown apps**).
           generate_release_notes: true
           draft: false
           prerelease: false
