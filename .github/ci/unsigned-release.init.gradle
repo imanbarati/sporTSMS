@@ -1,0 +1,34 @@
+// CI init script to produce an unsigned release APK and inject automatic version metadata
+// without modifying app/build.gradle.kts or its signingConfigs.
+//
+// Usage:
+//   ./gradlew :app:assembleRelease \
+//     --init-script .github/ci/unsigned-release.init.gradle \
+//     -PciVersionName=1.0.1 \
+//     -PciVersionCode=2
+
+gradle.afterProject { Project project ->
+    if (project.path == ':app') {
+        def androidExt = project.extensions.findByName('android')
+        if (androidExt != null) {
+            def releaseType = androidExt.buildTypes.findByName('release')
+            if (releaseType != null) {
+                releaseType.signingConfig = null
+            }
+
+            if (project.hasProperty('ciVersionName')) {
+                def verName = project.property('ciVersionName').toString().trim()
+                if (!verName.isEmpty()) {
+                    androidExt.defaultConfig.versionName = verName
+                }
+            }
+
+            if (project.hasProperty('ciVersionCode')) {
+                def verCodeStr = project.property('ciVersionCode').toString().trim()
+                if (verCodeStr.isInteger()) {
+                    androidExt.defaultConfig.versionCode = verCodeStr.toInteger()
+                }
+            }
+        }
+    }
+}

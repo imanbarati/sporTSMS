@@ -1,0 +1,6 @@
+{
+  "name": "RelaySMS",
+  "description": "Forwards incoming SMS messages from a chosen phone number directly to a Telegram group using your Telegram Bot.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
